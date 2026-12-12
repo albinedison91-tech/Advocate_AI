@@ -15,6 +15,7 @@ from google.genai import types
 st.set_page_config(page_title="Albin's Legal AI", page_icon="⚖️", layout="wide")
 
 TRACKER_FILE = "court_dates.csv"
+TEMPLATES_DIR = "templates"
 TRACKER_COLUMNS = [
     "Next Date",
     "Case No.",
@@ -61,7 +62,25 @@ if not check_login():
 
 current_user = st.session_state.get("current_user", "staff")
 
-# --- COURT-DATE TRACKER HELPERS ---
+# --- TEMPLATE & TRACKER HELPERS ---
+def extract_docx_text(file_source) -> str:
+    doc = Document(file_source)
+    parts = [p.text for p in doc.paragraphs if p.text.strip()]
+    for table in doc.tables:
+        for row in table.rows:
+            row_text = " | ".join(cell.text.strip() for cell in row.cells if cell.text.strip())
+            if row_text:
+                parts.append(row_text)
+    return "\n".join(parts)
+
+def list_saved_templates() -> list[str]:
+    if not os.path.isdir(TEMPLATES_DIR):
+        return []
+    return sorted(
+        f for f in os.listdir(TEMPLATES_DIR)
+        if f.lower().endswith((".docx", ".txt", ".pdf"))
+    )
+
 def load_cases() -> pd.DataFrame:
     if os.path.exists(TRACKER_FILE):
         df = pd.read_csv(TRACKER_FILE)
@@ -82,6 +101,7 @@ Rules:
 2. NEVER fabricate case law citations. Where a precedent is useful, write [VERIFY CITATION FOR: <legal point>].
 3. Use formal Indian court pleading language with numbered paragraphs, clear cause title placeholders, grounds, and a prayer clause.
 4. Keep client placeholders intact if provided.
+5. When a user provides an office template/format, strictly follow its exact structure, headings, numbering style, and phrasing while updating only the case-specific facts, dates, sections, and party details.
 """
 
 # --- HELPER: CREATE COURT-READY DOCX WITH DOCKET SHEET ---
@@ -188,6 +208,24 @@ tab1, tab2, tab3, tab4, tab5 = st.tabs([
 # === TAB 1: DRAFTING STUDIO ===
 with tab1:
     st.subheader("Draft Petitions, Notices & Affidavits")
+
+    # Custom Office Format Upload / Selection
+    with st.expander("📂 Use Your Own Office Format / Template (Optional)", expanded=True):
+        saved_templates = list_saved_templates()
+        t_col1, t_col2 = st.columns(2)
+        with t_col1:
+            selected_saved_template = st.selectbox(
+                "Choose a Saved Office Format",
+                ["None (Use Default Format)"] + saved_templates,
+                help="Upload .docx/.pdf/.txt files into a 'templates' folder in GitHub to keep them saved here permanently.",
+            )
+        with t_col2:
+            uploaded_template = st.file_uploader(
+                "Or Upload Your Format File (.docx, .pdf, .txt)",
+                type=["docx", "pdf", "txt"],
+                key="draft_template_uploader",
+            )
+
     col1, col2 = st.columns(2)
     with col1:
         doc_type = st.selectbox("Document Type", [
@@ -211,6 +249,28 @@ with tab1:
             st.warning("Please enter the case facts first.")
         else:
             client = get_client()
+            template_text = ""
+            template_pdf_bytes = None
+
+            if uploaded_template is not None:
+                fname = uploaded_template.name.lower()
+                if fname.endswith(".docx"):
+                    template_text = extract_docx_text(uploaded_template)
+                elif fname.endswith(".txt"):
+                    template_text = uploaded_template.read().decode("utf-8", errors="ignore")
+                elif fname.endswith(".pdf"):
+                    template_pdf_bytes = uploaded_template.read()
+            elif selected_saved_template != "None (Use Default Format)":
+                fpath = os.path.join(TEMPLATES_DIR, selected_saved_template)
+                if fpath.lower().endswith(".docx"):
+                    template_text = extract_docx_text(fpath)
+                elif fpath.lower().endswith(".txt"):
+                    with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                        template_text = f.read()
+                elif fpath.lower().endswith(".pdf"):
+                    with open(fpath, "rb") as f:
+                        template_pdf_bytes = f.read()
+
             prompt = f"""
             Draft a complete, court-ready {doc_type}.
             Court: {court_name}
@@ -218,10 +278,21 @@ with tab1:
             Sections: {sections}
             Facts & Instructions: {facts}
             """
-            with st.spinner("Drafting..."):
+            if template_text:
+                prompt += f"\n\nSTRICTLY FOLLOW THIS OFFICE FORMAT/TEMPLATE:\n---\n{template_text}\n---"
+            elif template_pdf_bytes:
+                prompt += "\n\nSTRICTLY FOLLOW THE EXACT FORMAT, HEADINGS, AND STYLE OF THE ATTACHED TEMPLATE PDF."
+
+            contents = (
+                [types.Part.from_bytes(data=template_pdf_bytes, mime_type="application/pdf"), prompt]
+                if template_pdf_bytes
+                else prompt
+            )
+
+            with st.spinner("Drafting using your format..."):
                 response = client.models.generate_content(
                     model=model_name,
-                    contents=prompt,
+                    contents=contents,
                     config=types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION, temperature=0.3),
                 )
                 st.session_state["last_draft"] = response.text
